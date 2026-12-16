@@ -1,4 +1,5 @@
 .venv/
+*.key
 .env
 .env.*
 !.env.example

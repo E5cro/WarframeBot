@@ -1,4 +1,7 @@
 import tempfile
+import asyncio
+import sqlite3
+from unittest.mock import MagicMock
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, patch
@@ -17,6 +20,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.enterContext(patch.object(bot, "DB", Path(folder.name) / "test.sqlite3"))
+        self.enterContext(patch.object(bot.storage, "KEY", Path(folder.name) / "test.key"))
         bot.init_db()
 
     async def test_alerts(self):
@@ -38,6 +42,7 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             user.send.assert_awaited_once()
             await bot.BaroSettings(True).toggle.callback(interaction)
             self.assertFalse(bot.subscribed(42))
+            self.assertEqual(bot.sql("SELECT * FROM baro_alerts"), [])
             trader.update(activation=date(300), expiry=date(400))
             now.return_value = 310
             await bot.deliver_baro(trader)
@@ -45,6 +50,53 @@ class BotTests(unittest.IsolatedAsyncioTestCase):
             await bot.BaroSettings(False).toggle.callback(interaction)
             await bot.deliver_baro(trader)
             self.assertEqual(user.send.await_count, 2)
+            await bot.personal_data.callback(interaction, True)
+            self.assertFalse(bot.subscribed(42))
+            self.assertTrue(interaction.response.send_message.call_args.kwargs["ephemeral"])
+
+    def test_encrypted_migration(self):
+        path = bot.DB.with_name("old.sqlite3")
+        db = sqlite3.connect(path)
+        db.execute("CREATE TABLE panels(guild INTEGER PRIMARY KEY,channel INTEGER,message INTEGER)")
+        db.execute("INSERT INTO panels VALUES (1,2,3)")
+        db.commit()
+        db.close()
+        with patch.object(bot, "DB", path):
+            bot.init_db()
+            self.assertEqual(bot.sql("SELECT * FROM panels"), [(1, 2, 3)])
+            original = path.read_bytes()
+            self.assertTrue(original.startswith(bot.storage.HEADER))
+            self.assertNotIn(b"SQLite format", original)
+            with patch.object(bot.storage, "KEY", path.with_suffix(".missing")):
+                with self.assertRaises(RuntimeError):
+                    bot.init_db()
+            self.assertEqual(original, path.read_bytes())
+
+    async def test_rate(self):
+        session = MagicMock()
+        response = session.get.return_value.__aenter__.return_value
+        response.status = 200
+        response.raise_for_status = MagicMock()
+        response.json.return_value = {"data": []}
+        starts = []
+        def capture(*args, **kwargs):
+            starts.append(bot.monotonic())
+            self.assertIn("Gribochelik", kwargs["headers"]["User-Agent"])
+            return session.get.return_value
+        session.get.side_effect = capture
+        with patch.object(bot.bot, "http_session", session, create=True), patch.object(bot, "cache", {}), \
+                patch.object(bot, "locks", {}), patch.object(bot, "next_market_request", 0):
+            await asyncio.gather(*(bot.fetch(bot.MARKET + "/" + s, 30) for s in "abcda"))
+            self.assertEqual(len(starts), 4)
+            self.assertGreaterEqual(starts[-1] - starts[0], 1)
+            response.status = 429
+            response.headers = {"Retry-After": "5"}
+            response.raise_for_status.side_effect = bot.aiohttp.ClientError()
+            with self.assertRaises(bot.aiohttp.ClientError):
+                await bot.fetch(bot.MARKET + "/e", 30)
+            with self.assertRaises(bot.aiohttp.ClientError):
+                await bot.fetch(bot.MARKET + "/f", 30)
+            self.assertEqual(len(starts), 5)
 
     async def test_market(self):
         item = {"slug": "lex_prime_set", "i18n": {"ru": {"name": "Лекс Прайм: Комплект"},

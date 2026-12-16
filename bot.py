@@ -1,7 +1,7 @@
 import asyncio
 import logging
 import os
-import sqlite3
+import storage
 import russian as ru
 import trading
 from pathlib import Path
@@ -18,16 +18,31 @@ WORLD = "https://api.warframestat.us/pc/"
 MARKET = "https://api.warframe.market/v2"
 cache = {}
 locks = {}
+PROJECT = "https://github.com/E5cro/WarframeBot"
+AGENT = f"Gribochelik/1.1 (+{PROJECT})"
+next_market_request = 0.0
 
 
 async def fetch(url, ttl):
+    global next_market_request
     async with locks.setdefault(MARKET if url.startswith(MARKET) else url, asyncio.Lock()):
         deadline, data = cache.get(url, (0, None))
         if monotonic() < deadline:
             return data
-        headers = {"Language": "ru", "Platform": "pc", "User-Agent": "TennoDiscordBot/1.0"}
+        headers = {"Language": "ru", "Platform": "pc", "User-Agent": AGENT}
+        market_request = url.startswith(MARKET + "/")
+        if market_request:
+            wait = next_market_request - monotonic()
+            if wait > 0.37:
+                raise aiohttp.ClientError("Warframe Market просит подождать")
+            await asyncio.sleep(max(0, wait))
+            next_market_request = monotonic() + 0.36
         timeout = 6 if "fissures" in url or url in (RAW_WORLD, NODES) else 30
-        async with bot.http_session.get(url, headers=headers, timeout=timeout) as response:
+        async with bot.http_session.get(url, headers=headers, timeout=timeout,
+                                        allow_redirects=not market_request) as response:
+            if market_request and response.status == 429:
+                delay = response.headers.get("Retry-After", "")
+                next_market_request = monotonic() + max(1, int(delay) if delay.isdecimal() else 60)
             response.raise_for_status()
             data = await response.json(content_type=None)
         if len(cache) > 256:
@@ -243,17 +258,14 @@ def card(title, body, icon="OroFusexOrnamentB"):
 
 
 def sql(query, args=()):
-    db = sqlite3.connect(DB)
-    try:
-        with db:
-            return db.execute(query, args).fetchall()
-    finally:
-        db.close()
+    return storage.execute(DB, query, args)
 
 
 def init_db():
     sql("CREATE TABLE IF NOT EXISTS quotes (slug TEXT, day INTEGER, sell INTEGER, buy INTEGER, PRIMARY KEY(slug, day))")
     sql("CREATE TABLE IF NOT EXISTS baro_alerts (user INTEGER PRIMARY KEY, enabled INTEGER DEFAULT 0, last_visit INTEGER DEFAULT 0)")
+    sql("DELETE FROM baro_alerts WHERE enabled=0")
+    sql("DELETE FROM quotes WHERE day < ?", (int(time() // 86400) - 6,))
     sql("CREATE TABLE IF NOT EXISTS panels (guild INTEGER PRIMARY KEY, channel INTEGER, message INTEGER)")
 
 
@@ -303,6 +315,11 @@ class Panel(discord.ui.View):
 
 @tasks.loop(minutes=1)
 async def refresh():
+    for key, (deadline, _) in list(cache.items()):
+        if deadline <= monotonic():
+            cache.pop(key, None)
+    if refresh.current_loop % 60 == 0:
+        sql("DELETE FROM quotes WHERE day < ?", (int(time() // 86400) - 6,))
     rows = sql("SELECT channel, message FROM panels")
     if not rows:
         return
@@ -322,7 +339,7 @@ async def refresh():
         except discord.NotFound:
             sql("DELETE FROM panels WHERE message=?", (message,))
         except discord.HTTPException:
-            logging.exception("Не удалось обновить панель %s", message)
+            logging.warning("Не удалось обновить панель")
 
 
 @refresh.before_loop
@@ -371,6 +388,10 @@ def subscribed(uid):
     return bool(sql("SELECT 1 FROM baro_alerts WHERE user=? AND enabled=1", (uid,)))
 
 
+def forget(uid):
+    sql("DELETE FROM baro_alerts WHERE user=?", (uid,))
+
+
 class BaroSettings(discord.ui.View):
     def __init__(self, active):
         super().__init__(timeout=300)
@@ -381,8 +402,10 @@ class BaroSettings(discord.ui.View):
     @discord.ui.button(label="Подписаться")
     async def toggle(self, interaction, button):
         uid = interaction.user.id
-        sql("INSERT INTO baro_alerts(user,enabled) VALUES (?,?) "
-            "ON CONFLICT(user) DO UPDATE SET enabled=excluded.enabled", (uid, int(not self.active)))
+        if self.active:
+            forget(uid)
+        else:
+            sql("INSERT OR IGNORE INTO baro_alerts(user,enabled) VALUES (?,1)", (uid,))
         await preferences(interaction, edit=True)
 
 
@@ -392,7 +415,8 @@ async def preferences(interaction, edit=False):
     embed = card("Прибытие Баро Ки’Тиира", f"Личные уведомления **{state}**.\n\n"
                  "Одно сообщение за визит с местом встречи и временем отбытия. "
                  "Если Баро уже здесь, уведомление придёт при ближайшей проверке. "
-                 "Разрешите личные сообщения от участников сервера.")
+                 "Разрешите личные сообщения от участников сервера. При отписке запись удаляется.\n"
+                 f"[Обработка данных]({PROJECT}/blob/main/PRIVACY.md)")
     if edit:
         await interaction.response.edit_message(embed=embed, view=BaroSettings(active))
     else:
@@ -420,7 +444,7 @@ async def deliver_baro(trader):
             embed.set_footer(text="Время на момент отправки   •   Настройки в /уведомления")
             await user.send(embed=embed)
         except (discord.Forbidden, discord.NotFound):
-            sql("UPDATE baro_alerts SET enabled=0 WHERE user=?", (uid,))
+            forget(uid)
         except discord.HTTPException:
             logging.warning("Не удалось доставить уведомление Баро, повторим позже")
         else:
@@ -442,6 +466,27 @@ async def wait_baro():
     await bot.wait_until_ready()
 
 
+def policies():
+    return (f"[Конфиденциальность]({PROJECT}/blob/main/PRIVACY.md)   ·   "
+            f"[Условия использования]({PROJECT}/blob/main/TERMS.md)")
+
+
+@tree.command(name="данные", description="Проверить подписку и удалить свои данные из базы бота")
+@app_commands.describe(удалить="Удалить подписку и отметку о доставке без возможности отмены")
+async def personal_data(interaction: discord.Interaction, удалить: bool = False):
+    uid = interaction.user.id
+    active = subscribed(uid)
+    if удалить:
+        forget(uid)
+        text = "Подписка и отметка о доставке удалены." if active else "Записи о подписке нет."
+    elif active:
+        text = ("Подписка на Баро включена. Хранятся ваш ID Discord и отметка о последнем визите. "
+                "Чтобы удалить запись, выберите в /данные параметр «удалить» → True.")
+    else:
+        text = "Записи о подписке нет. История цен хранится без привязки к пользователям."
+    await interaction.response.send_message(text + "\n" + policies(), ephemeral=True)
+
+
 @tree.command(name="помощь", description="Игровые команды и поиск цен")
 async def help_command(interaction: discord.Interaction):
     embed = card("Справочник команд", "Система Истока   /   PC")
@@ -452,6 +497,7 @@ async def help_command(interaction: discord.Interaction):
         "**/цена** — начните вводить `Лекс Прайм` или `Lex Prime` и выберите предмет. "
         "В карточке выберите продавца, чтобы получить текст для игрового чата."), inline=False)
     embed.add_field(name="Личные сообщения", value="**/уведомления** — подписка на прибытие Баро Ки’Тиира.", inline=False)
+    embed.add_field(name="Ваши данные", value="**/данные** — проверить или удалить подписку.\n" + policies(), inline=False)
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
