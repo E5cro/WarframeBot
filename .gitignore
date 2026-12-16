@@ -1,0 +1,10 @@
+.venv/
+.env
+.env.*
+!.env.example
+*.log
+*.bundle
+*.zip
+*.sqlite3*
+__pycache__/
+panels.sqlite3*
