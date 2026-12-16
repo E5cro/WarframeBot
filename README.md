@@ -76,10 +76,14 @@ if (-not (Test-Path .env)) { Copy-Item .env.example .env }
 
 ## Автор и источники
 
-Автор проекта — [E5cro](https://github.com/E5cro). Исходный код бота доступен по [лицензии MIT](LICENSE).
+Автор проекта — [E5cro](https://github.com/E5cro). Исходный код бота доступен по [лицензии MIT](LICENSE). Вы можете запускать, изменять и распространять код. При передаче копий или существенных частей кода сохраняйте текст лицензии и уведомление об авторских правах. Если распространяете каталог, сохраните также [уведомление WFCD](licenses/WFCD.txt).
 
 - Расписание и события — [WarframeStat](https://api.warframestat.us/) и [Warframe World State](https://api.warframe.com/cdn/worldState.php).
 - Цены и заявки — [Warframe Market](https://warframe.market/).
-- Названия локаций — Warframe Public Export. Справочник предметов и миниатюр — [WFCD/warframe-items](https://github.com/WFCD/warframe-items) ([лицензия источника](LICENSE-WFCD)). Дополнительные данные миссий — [WFCD/warframe-worldstate-data](https://github.com/WFCD/warframe-worldstate-data).
+- Названия локаций — Warframe Public Export. Справочник предметов и миниатюр — [WFCD/warframe-items](https://github.com/WFCD/warframe-items) ([лицензия источника](licenses/WFCD.txt)). Дополнительные данные миссий — [WFCD/warframe-worldstate-data](https://github.com/WFCD/warframe-worldstate-data).
 
 Gribochelik — независимый фанатский проект. Warframe и игровые изображения принадлежат Digital Extremes. Лицензия на код бота не распространяется на чужие игровые материалы.
+
+## Использование материалов Warframe
+
+Проект не связан с Digital Extremes и не одобрен компанией. Используйте игровые материалы в соответствии с [правилами Digital Extremes](https://www.warframe.com/en/contentpolicy). Не берите плату за доступ к фанатским материалам Warframe. Для использования логотипов Warframe или Digital Extremes требуется письменное разрешение компании. При работе со сторонними сервисами соблюдайте их условия использования.
